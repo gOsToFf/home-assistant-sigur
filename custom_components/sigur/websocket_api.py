@@ -29,6 +29,8 @@ from homeassistant.components.websocket_api.messages import event_message
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
+from .api.event_codes import EventCategory, resolve_event_code
+from .api.parser import DenyReason
 from .bindings import DirectionMode
 from .compat import vol
 from .const import DOMAIN, EVENT_SIGUR, PANEL_DATA_CHANGED
@@ -53,6 +55,28 @@ _ENTITY_KEYS: dict[str, str] = {
 
 #: Guards against re-registering the commands for every config entry.
 _REGISTERED = f"{DOMAIN}_websocket_registered"
+
+_CLASSIC_DENIAL_LABELS = {
+    DenyReason.SYSTEM: "Системный отказ",
+    DenyReason.UNKNOWNKEY: "Неизвестный код пропуска",
+    DenyReason.RULEDENY: "Режим не позволяет проход",
+    DenyReason.RULEDENYAP: "Нет допуска на точку доступа",
+    DenyReason.RULEDENYTIME: "Нет допуска в это время",
+}
+
+
+def _denial_label(data: Mapping[str, Any]) -> str | None:
+    if data.get("category") != EventCategory.ACCESS_DENIED:
+        return None
+    code = data.get("event_code")
+    if isinstance(code, int):
+        resolved = resolve_event_code(code)
+        if resolved.category == EventCategory.ACCESS_DENIED:
+            return resolved.description_ru.replace("Доступ запрещен. ", "Запрещён: ", 1)
+    reason = data.get("deny_reason")
+    if not reason or reason == DenyReason.UNKNOWN:
+        return None
+    return f"Запрещён: {_CLASSIC_DENIAL_LABELS.get(reason, reason)}"
 
 
 @callback
@@ -232,8 +256,11 @@ async def ws_panel_subscribe(
     @callback
     def forward_event(event: Event) -> None:
         if _event_allowed(hass, store.access_for(user), event.data):
+            data = event.data
+            if label := _denial_label(data):
+                data = {**data, "denial_label": label}
             connection.send_message(
-                event_message(msg["id"], {"type": "event", "event": event.data})
+                event_message(msg["id"], {"type": "event", "event": data})
             )
 
     @callback
