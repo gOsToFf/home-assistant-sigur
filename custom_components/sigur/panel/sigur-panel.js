@@ -41,6 +41,7 @@ const FEED_LIMIT = 60;
 const FEED_BUFFER = 300;
 /** Where the chosen access points are remembered, per browser. */
 const SELECTION_STORAGE_KEY = "sigur-panel-selection";
+const ZONE_STORAGE_KEY = "sigur-panel-zone";
 
 const MODE_LABELS = {
   normal: "Нормальный",
@@ -172,6 +173,8 @@ class SigurPanel extends HTMLElement {
     this._onlyProblems = false;
     this._selection = loadSelection();
     this._shown = this._selection;
+    this._zoneFilter = null;
+    this._zonePoints = null;
     this._presets = [];
     this._restricted = false;
     this._activePreset = null;
@@ -195,7 +198,10 @@ class SigurPanel extends HTMLElement {
     this._hass = hass;
     this._isAdmin = hass.user?.is_admin ?? false;
     if (first) {
-      this._loadUserData().then(() => this._load());
+      this._loadUserData().then(() => {
+        this._restoreZoneFilter();
+        return this._load();
+      });
       this._subscribe();
     } else if (this._loaded) {
       // Structure is unchanged; only the live values need repainting.
@@ -238,16 +244,19 @@ class SigurPanel extends HTMLElement {
       this._error = err?.message ?? String(err);
     }
     if (
+      !this._error &&
       this._activePreset &&
       !this._presets.some((preset) => preset.id === this._activePreset)
     ) {
       // Deleted, or no longer assigned to this user.
       this._activePreset = null;
+      this._setZoneFilter(null);
     }
     if (!this._presets.some((preset) => preset.id === this._basePreset)) {
       this._basePreset = null;
     }
     this._updateShown();
+    if (!this._error && this._zoneFilter) this._setZoneFilter(this._zoneFilter);
     this._loaded = true;
     this._render();
   }
@@ -378,7 +387,44 @@ class SigurPanel extends HTMLElement {
 
   /** Whether the access point is among the chosen ones. */
   _isSelected(entryId, apId) {
-    return !this._shown || this._shown.has(apKey(entryId, apId));
+    const key = apKey(entryId, apId);
+    return (!this._shown || this._shown.has(key)) &&
+      (!this._zonePoints || this._zonePoints.has(key));
+  }
+
+  _zoneStorageKey() {
+    return `${ZONE_STORAGE_KEY}:${this._hass?.user?.id ?? ""}`;
+  }
+
+  _restoreZoneFilter() {
+    try {
+      const saved = JSON.parse(window.sessionStorage.getItem(this._zoneStorageKey()));
+      if (saved?.preset === this._activePreset) this._zoneFilter = saved.zone;
+    } catch {
+      // The filter works in memory if browser storage is unavailable.
+    }
+  }
+
+  _setZoneFilter(zone) {
+    const server = zone && this._servers.find((item) => item.entry_id === zone.entryId);
+    const points = server && this._zonesOf(server).get(zone.name);
+    this._zoneFilter = points ? zone : null;
+    this._zonePoints = points
+      ? new Set(points.map((ap) => apKey(server.entry_id, ap.id)))
+      : null;
+    try {
+      const key = this._zoneStorageKey();
+      if (this._zoneFilter) {
+        window.sessionStorage.setItem(key, JSON.stringify({
+          preset: this._activePreset,
+          zone: this._zoneFilter,
+        }));
+      } else {
+        window.sessionStorage.removeItem(key);
+      }
+    } catch {
+      // The filter works in memory if browser storage is unavailable.
+    }
   }
 
   /** The preset being looked through, if any. */
@@ -424,6 +470,7 @@ class SigurPanel extends HTMLElement {
   /** Look through a preset, or through everything with `null`. */
   _choosePreset(presetId) {
     this._activePreset = presetId;
+    this._setZoneFilter(null);
     this._basePreset = null;
     if (!presetId) {
       this._selection = null;
@@ -439,14 +486,15 @@ class SigurPanel extends HTMLElement {
    * Whether an event belongs to the chosen access points.
    *
    * An event with no access point - the server itself lost its link - is
-   * shown as long as any point of that server is chosen.
+   * shown as long as any point of that server is chosen and no zone is active.
    */
   _eventSelected(event) {
-    if (!this._shown) return true;
     const entryId = event.server_entry_id;
     if (event.access_point_id != null) {
       return this._isSelected(entryId, event.access_point_id);
     }
+    if (this._zonePoints) return false;
+    if (!this._shown) return true;
     const server = this._servers.find((item) => item.entry_id === entryId);
     return (server?.access_points ?? []).some((ap) =>
       this._isSelected(entryId, ap.id),
@@ -547,6 +595,7 @@ class SigurPanel extends HTMLElement {
                       this._selectionLabel(),
                     )}</button>
             <button id="reload" title="Перечитать список точек доступа">Обновить</button>
+            ${this._zoneFilter ? `<button id="clear-zone" title="Сбросить фильтр зоны">${escapeHtml(this._zoneFilter.name)} &times;</button>` : ""}
           </div>
           ${this._picker()}
           <p id="nothing-selected" class="center muted hidden">
@@ -578,7 +627,15 @@ class SigurPanel extends HTMLElement {
       .map(
         ([zone, points]) => `
         <section class="zone" data-zone="${escapeHtml(zone)}">
-          <h3>${escapeHtml(zone)}</h3>
+          <h3>
+            ${escapeHtml(zone)}
+            <button type="button" class="zone-filter"
+                    title="Фильтр по зоне «${escapeHtml(zone)}»"
+                    aria-label="Фильтр по зоне «${escapeHtml(zone)}»"
+                    aria-pressed="${this._zoneFilter?.entryId === server.entry_id && this._zoneFilter.name === zone}">
+              <ha-icon icon="mdi:filter-outline"></ha-icon>
+            </button>
+          </h3>
           <div class="grid">
             ${points.map((ap) => this._tile(server, ap)).join("")}
           </div>
@@ -793,6 +850,7 @@ class SigurPanel extends HTMLElement {
       this._toast(err?.message ?? String(err));
       return;
     }
+    if (this._activePreset !== saved.id) this._setZoneFilter(null);
     this._activePreset = saved.id;
     this._basePreset = null;
     this._selection = null;
@@ -904,6 +962,7 @@ class SigurPanel extends HTMLElement {
       this._basePreset = this._activePreset;
       this._activePreset = null;
       this._saveUserData();
+      if (this._zoneFilter) this._setZoneFilter(this._zoneFilter);
     }
     this._updateShown();
     this._paintPicker();
@@ -1105,6 +1164,20 @@ class SigurPanel extends HTMLElement {
   }
 
   _bind() {
+    this.shadowRoot.getElementById("clear-zone")?.addEventListener("click", () => {
+      this._setZoneFilter(null);
+      this._render();
+    });
+    for (const button of this.shadowRoot.querySelectorAll(".zone-filter")) {
+      button.addEventListener("click", () => {
+        const entryId = button.closest(".server").dataset.entry;
+        const name = button.closest(".zone").dataset.zone;
+        this._setZoneFilter(
+          button.getAttribute("aria-pressed") === "true" ? null : { entryId, name },
+        );
+        this._render();
+      });
+    }
     const filter = this.shadowRoot.getElementById("filter");
     if (filter) {
       filter.addEventListener("input", (event) => {
@@ -1325,6 +1398,7 @@ class SigurPanel extends HTMLElement {
     feed.innerHTML = events
       .map((event) => {
         const category = event.category ?? "unknown";
+        const label = event.denial_label ?? CATEGORY_LABELS[category] ?? category;
         const direction = DIRECTION_LABELS[event.direction] ?? "";
         const who = event.object_name
           ? `<span class="who">${escapeHtml(event.object_name)}</span>`
@@ -1334,7 +1408,7 @@ class SigurPanel extends HTMLElement {
             <span class="time">${escapeHtml(formatTime(event.occurred_at))}</span>
             <span class="what">
               <span class="ap">${escapeHtml(event.access_point_name ?? "—")}</span>
-              <span class="cat">${escapeHtml(CATEGORY_LABELS[category] ?? category)}</span>
+              <span class="cat">${escapeHtml(label)}</span>
               ${who}
             </span>
             <span class="dir">${escapeHtml(direction)}</span>
@@ -1400,12 +1474,33 @@ SigurPanel.styles = `
   }
   h2 { font-size: 20px; font-weight: 500; margin: 0; }
   h3 {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     font-size: 13px;
     font-weight: 500;
     text-transform: uppercase;
     letter-spacing: .06em;
     color: var(--secondary-text-color);
     margin: 20px 0 10px;
+  }
+  .zone-filter {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    --mdc-icon-size: 18px;
+  }
+  .zone-filter:hover,
+  .zone-filter[aria-pressed="true"] {
+    color: var(--primary-color);
+    background: var(--secondary-background-color);
   }
   .badges { display: flex; gap: 6px; flex-wrap: wrap; }
   .badge {

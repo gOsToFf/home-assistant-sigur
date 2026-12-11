@@ -395,6 +395,38 @@ async def test_a_non_admin_can_subscribe_and_hears_everything_unassigned(
     assert message["event"]["event"]["access_point_id"] == 2
 
 
+@pytest.mark.parametrize(
+    ("details", "label"),
+    [
+        ({"event_code": 14}, "Запрещён: Повторный проход"),
+        ({"deny_reason": "RULEDENYTIME"}, "Запрещён: Нет допуска в это время"),
+        ({"deny_reason": "UNKNOWN"}, None),
+    ],
+)
+async def test_the_panel_stream_includes_the_denial_reason(
+    hass: HomeAssistant,
+    server: FakeSigurServer,
+    hass_ws_client,
+    details: dict[str, Any],
+    label: str | None,
+) -> None:
+    entry = await _setup(hass, server)
+    client = await hass_ws_client(hass)
+    assert (await _call(client, {"type": "sigur/panel/subscribe"}))["success"]
+
+    payload = {
+        "server_entry_id": entry.entry_id,
+        "access_point_id": 1,
+        "category": "access_denied",
+        **details,
+    }
+    hass.bus.async_fire(EVENT_SIGUR, payload)
+
+    message = await client.receive_json()
+    expected = {**payload, "denial_label": label} if label else payload
+    assert message["event"]["event"] == expected
+
+
 async def test_the_stream_says_when_presets_change(
     hass: HomeAssistant,
     server: FakeSigurServer,
